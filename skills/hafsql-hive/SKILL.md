@@ -60,6 +60,29 @@ HAFSQL_SSL=false
 > This is a shared public node — avoid full-table scans and always use
 > `id_from_timestamp` / indexed filters (see §3). Cache results on your side.
 
+> **Credentials in code.** `hafsql_public` / `hafsql_public` is a published,
+> read-only login for this shared instance, so it is shown inline above for quick
+> testing. In application code still read connection details from the environment
+> (`process.env.HAFSQL_*`), never hard-code them: that lets you point at your own
+> HAF node later, and keeps the habit right for credentials that *are* secret.
+> Do not commit a `.env` file, even one holding only these public values.
+
+### How the claims in this skill were checked
+
+- **Schema, units and query shapes** (§1–§4, §11–§13, §16): run against the public
+  instance above on 2026-11-26, reading the view definitions (`\d+ hafsql.<view>`)
+  and comparing sample rows with the same data from a Hive API node.
+- **Vote value** (§5): computed values compared with the vote value peakd displays
+  for the same accounts, 2026-11.
+- **Chain constants** (`vote_power_reserve_rate = 10`, asset precisions,
+  `vests_per_hive` ≈ `total_vesting_shares / total_vesting_fund_hive`) and
+  **community ids** (§18): checked with `database_api.get_dynamic_global_properties`,
+  `bridge.get_community` and `bridge.get_ranked_posts` on `api.hive.blog`, 2026-12-09
+  (head block 112 379 554).
+
+Every dated claim was true on that date. HafSQL views and Hive constants can change
+with a new release or hardfork: re-check before relying on one for money.
+
 
 ## 1  Schema map — which table does what
 
@@ -254,12 +277,26 @@ const hp = vests / vestsPerHive;   // ✅  e.g. 174 110 743 VESTS / 1601.33 = 10
 ```
 
 The raw `total_vesting_fund_hive` / `total_vesting_shares` columns are **integer
-chain units** (milli-HIVE ×1e3 and micro-VESTS ×1e6). Dividing them directly gives
-a HIVE-per-VEST ratio **1000× too small**:
+chain units**, with different scales:
+
+| Column | Stored as | Example (2026-12-09) | Whole units |
+|--------|-----------|----------------------|-------------|
+| `total_vesting_fund_hive` | HIVE × 10³ (3 decimals) | `221098810164` | 221 098 810.164 HIVE |
+| `total_vesting_shares` | VESTS × 10⁶ (6 decimals) | `353670023313251247` | 353 670 023 313.251247 VESTS |
+
+Convert each to whole units **before** dividing. If you divide the raw integers,
+the numerator carries 10³ and the denominator 10⁶, so the result is the true
+HIVE-per-VEST ratio × 10³ / 10⁶, i.e. **divided by 1000**, and every HP figure
+computed from it comes out 1000 times smaller than it should:
 
 ```js
+// ✅ whole HIVE / whole VESTS
 const hivePerVest = (row.total_vesting_fund_hive / 1e3) / (row.total_vesting_shares / 1e6);
-// or simply: 1 / row.vests_per_hive
+//   = 221 098 810.164 / 353 670 023 313.25 ≈ 0.000625  (= 1 / 1599.6)
+// ✅ same thing, simpler:
+const hivePerVest2 = 1 / row.vests_per_hive;
+
+// ❌ raw / raw = 221098810164 / 353670023313251247 ≈ 0.000000625 — 1000× too small
 ```
 
 From the Hive API instead (`condenser_api.get_dynamic_global_properties`):
@@ -288,10 +325,22 @@ const voteValue100Usd = voteHive100 * hivePrice;
 **Why these constants:**
 - `1_000_000`: rshares are computed from VESTS in their integer "satoshi" form.
   VESTS have 6 decimal places, so 1 VEST = 1 000 000 units.
-- `0.02`: a 100 % vote spends **2 % of the voter's voting mana** (`used_mana = current_mana × weight / 10000 / 50`).
-  rshares come from the mana spent, not from the whole stake.
-- The result is the vote's **full** contribution to the post's payout. This is what peakd shows.
-  At payout it is split 50/50 between author and curators (post-HF21), and beneficiaries come out of the author half.
+- `0.02`: the fraction of **voting mana** (not of stake) a 100 % weight vote spends.
+  It comes from the chain's vote code:
+  `used_mana = current_mana × weight/10000 × 86 400 / (vote_power_reserve_rate × 432 000)`.
+  With `vote_power_reserve_rate = 10` (current value, read it from
+  `get_dynamic_global_properties` if you want to be safe) that is `86 400 / 4 320 000 = 1/50 = 0.02`.
+  At 100 % voting power, `current_mana` equals `effectiveVests × 1e6`, and the vote's
+  rshares are the mana it spent. This ignores the small vote dust threshold the chain
+  subtracts, which only matters for tiny accounts.
+- **Total, not author.** `voteHive100` is the vote's contribution to the **total** post
+  payout (author + curators together). This is the number peakd shows as vote value.
+  - Author side (incl. beneficiaries): `voteHive100 × 0.5`
+  - Curation side (all curators of the post together): `voteHive100 × 0.5`
+  The 50/50 split is the post-HF21 rule (`HIVE_CURATION_REWARD_PERCENT` = 50 %).
+  Beneficiaries are paid out of the author's half, so the author's own share can be
+  below 50 %. What the voter themselves gets back as curation is a separate,
+  timing-dependent number and is not computed here.
 
 > Older versions of this skill wrote this as `* 1_000_000 / 25 * 0.5` and called the `0.5` the "author share".
 > `/25 × 0.5` is the same number as `× 0.02`, so the values were right but the explanation was wrong.
@@ -303,7 +352,7 @@ const voteValue100Usd = voteHive100 * hivePrice;
 |-----------------------------|---------|
 | `effectiveVests * 1e6 * 0.02` | ✅ correct, matches peakd |
 | `effectiveVests * 1e6` (mana fraction omitted) | **50× too large** |
-| `effectiveVests * 1e6 * 0.02 * 0.5` | ½ of the displayed value (author share only) |
+| `effectiveVests * 1e6 * 0.02 * 0.5` | ½ of the displayed value: this is the author-side share, not the total |
 | `effectiveVests` (1e6 omitted) | 1 000 000× too small, rounds to `$0.0000` |
 
 `voteValue100Usd` is the dollar value of one **100 % weight, 100 % VP** vote.
@@ -385,11 +434,17 @@ function parseAmt(s) {
 }
 ```
 
-> The bare `parseFloat(s.amount)` pattern (without dividing by precision) will
-> give a value 1 000× or 1 000 000× too large for HIVE/HBD/VESTS objects
-> respectively, while still computing HP correctly if both `vesting_shares`
-> and `total_vesting_shares` are both off by the same factor (the error cancels
-> in the ratio). The *vote value formula* will silently inflate.
+> The bare `parseFloat(s.amount)` pattern (without dividing by precision) gives
+> a value 1 000× too large for HIVE and HBD (precision 3) and 1 000 000× too
+> large for VESTS (precision 6).
+>
+> Errors only cancel in a ratio of two values **with the same precision**, e.g.
+> `vesting_shares / total_vesting_shares` (both VESTS, both ×10⁶): an account's
+> share of total stake comes out right by accident. Any formula that mixes
+> assets does not cancel. HP = `vesting_shares × total_vesting_fund_hive /
+> total_vesting_shares` mixes VESTS and HIVE and ends up 1000× too large; the
+> vote value formula mixes VESTS, HIVE and HBD and is wrong too. Do not rely on
+> cancellation: always use the precision-aware `parseAmt`.
 
 
 ## 8  Common Hive API calls (backend / Node.js)
@@ -768,16 +823,26 @@ same `author` + `permlink`. Counting rows overcounts, and reading `body` may giv
 an old version. Deduplicate to the latest version with `DISTINCT ON`:
 
 ```sql
-SELECT DISTINCT ON (c.permlink)
-  c.author, c.permlink, c.parent_author, c.parent_permlink, c.json_metadata,
-  hafsql.get_timestamp(c.id) AS created_at        -- timestamp of the latest edit
-FROM hafsql.operation_comment_view c
-WHERE c.author = $1
-  AND c.parent_author != ''                       -- replies only
-  AND c.id > hafsql.id_from_timestamp(NOW() AT TIME ZONE 'utc' - INTERVAL '90 days', true)
-ORDER BY c.permlink, c.id DESC                    -- DESC → newest version wins
+SELECT * FROM (
+  SELECT DISTINCT ON (c.permlink)
+    c.id, c.author, c.permlink, c.parent_author, c.parent_permlink, c.json_metadata,
+    hafsql.get_timestamp(c.id) AS created_at      -- timestamp of the latest edit
+  FROM hafsql.operation_comment_view c
+  WHERE c.author = $1
+    AND c.parent_author != ''                     -- replies only
+    AND c.id > hafsql.id_from_timestamp(NOW() AT TIME ZONE 'utc' - INTERVAL '90 days', true)
+  ORDER BY c.permlink, c.id DESC                  -- DESC → newest version of each permlink wins
+) latest
+ORDER BY latest.id DESC                           -- then rank the deduped rows by recency
 LIMIT 15000
 ```
+
+**Why the subquery.** `DISTINCT ON` needs its `ORDER BY` to start with the
+`DISTINCT ON` column, and `LIMIT` is applied after that ordering. Writing
+`… ORDER BY c.permlink, c.id DESC LIMIT 15000` in one level would keep the
+first 15 000 permlinks **alphabetically**, not the 15 000 most recent ones.
+Dedup in the inner query, then order by `id DESC` and limit in the outer one.
+(If you need every row in the window, drop the `LIMIT` instead.)
 
 Fetch bodies separately for only the subset you need (`LEFT(body, 500)` keeps rows small).
 
@@ -848,12 +913,22 @@ LEFT JOIN hivemind_app.hive_category_data hcd ON hcd.id    = hp.category_id
 **Microblog / snap detection:** classify by community id, not by `parent_permlink`
 patterns. Replies to another user's snap carry a random permlink with no marker.
 
-| Community | Platform |
-|-----------|----------|
-| `hive-124838` | PeakSnaps / Snapie |
-| `hive-125125` | Ecency Waves |
-| `hive-115814` | Sportsbites |
-| `hive-167922` | LeoFinance (mixed blog and threads, so detect LeoThreads by `json_metadata.app` starting with `leothreads` or by `parent_author`) |
+| Community | On-chain title | Created | Platform | Evidence (2026-12-09) |
+|-----------|----------------|---------|----------|------------------------|
+| `hive-124838` | Snaps | 2024-10-04 | PeakSnaps / Snapie | latest 20 posts all by container `peak.snaps`, app `peakd` |
+| `hive-125125` | Town Square | 2019-11-12 | Ecency Waves | container posts by `ecency`, mostly app `ecency` |
+| `hive-115814` | Sportsblock | 2025-10-17 | Sportsbites | containers by `sportsblock` / `sportsbites`, app `sportsblock` |
+| `hive-167922` | LeoFinance | 2019-11-26 | LeoFinance (mixed blog and threads, so detect LeoThreads by `json_metadata.app` starting with `leothreads` or by `parent_author`) | mixed apps, `leothreads` most common |
+
+Source: `bridge.get_community` (title, created date) and `bridge.get_ranked_posts`
+(`sort: "created"`, latest 20 posts: authors and `json_metadata.app`) on
+`api.hive.blog`, 2026-12-09. The mapping from community to front-end is an
+observation, not something the chain guarantees: apps can move to a new community.
+Re-check with:
+
+```bash
+curl -s https://api.hive.blog -d '{"jsonrpc":"2.0","method":"bridge.get_community","params":{"name":"hive-124838"},"id":1}'
+```
 
 
 ## 19  Index cheat-sheet — write queries that hit these
@@ -931,7 +1006,7 @@ ORDER BY created_at DESC
 | Joining `dynamic_global_properties` without the LIMIT subquery | Result × 100 M rows; client OOM | Scalar subquery `(SELECT vests_per_hive … ORDER BY block_num DESC LIMIT 1)` (§4) |
 | `vests * vests_per_hive` | HP millions of times too big | `vests / vests_per_hive` — it is VESTS per HIVE (§4) |
 | Wrong rshares factor in vote value | Vote values 50× too large (no `0.02`) or `$0.00` (no `1e6`) | `rshares = effectiveVests * 1e6 * 0.02` (§5) |
-| `parseAmt` without precision division | HP shows correct (error cancels) but vote values are 1000× inflated | Use precision-aware parseAmt (§7) |
+| `parseAmt` without precision division | HIVE/HBD 1000× and VESTS 10⁶× too large; only same-asset ratios (e.g. stake share) come out right by accident | Use precision-aware parseAmt (§7) |
 | `rc_api.find_rc_accounts` params wrapped in array | `"Bad Cast: Invalid cast from array_type to Object"` | Pass plain object: `{ accounts: [u] }`, not `[{ accounts: [u] }]` |
 | RC/VP `current_mana` used raw | Shows stale low % that ignores time since last activity | Regenerate forward: `stored + elapsed * (max / regen_secs)` (§6) |
 | `acc.reputation` from HAFAH `get_accounts` | Always `0` | Use hivemind view or `follow_api.get_account_reputations` (§10) |
@@ -949,7 +1024,7 @@ ORDER BY created_at DESC
 | Querying `operation_comment_reward_table` with a 7-day window | Returns payouts for posts from 2 weeks ago, misses this week's | Use 30-day window (§2) |
 | `hafsql.to_json(payload)` on `operation_custom_json_view` | `column "payload" does not exist` | The column is `json` (text): `hafsql.to_json(json)` (§1) |
 | Querying `hafsql.operation_types` | `relation does not exist` (silent if caught) | Use `hafsql.haf_operation_types` / `hafd.operation_types` with the `hive::protocol::` prefix (§1) |
-| Counting rows in `operation_comment_view` | Edited posts counted 2+ times; old body text | `DISTINCT ON (permlink) … ORDER BY permlink, id DESC` (§16) |
+| Counting rows in `operation_comment_view` | Edited posts counted 2+ times; old body text | `DISTINCT ON (permlink) … ORDER BY permlink, id DESC` in a subquery, then `ORDER BY id DESC LIMIT` outside (§16) |
 | Trusting `hafsql.comments.body` for just-edited posts | Text added in an edit is missing | Re-fetch recent bodies from the Hive API (§16) |
 | Looking for DHF payouts in transfers | 0 rows. Proposal pay is a virtual op | `operation_proposal_pay_table`, `payer='hive.fund'`, `proposal_id != 0` (§17) |
 | Detecting snaps by `parent_permlink` pattern | Misses replies to other users' snaps | Classify by community id via the hivemind join (§18) |

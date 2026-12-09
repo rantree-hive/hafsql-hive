@@ -49,6 +49,8 @@ user=hafsql_public  password=hafsql_public  sslmode=disable
 
 Maintained by @mahdiyari. Use indexed queries and cache results — it's a shared node.
 
+These are published, read-only credentials. In application code, still load them from environment variables rather than hard-coding them, so you can switch to your own HAF node later (see SKILL.md §0).
+
 ## Usage
 
 Once installed, Claude applies these patterns automatically when writing backend code that queries HafSQL or calls `condenser_api` / `rc_api`.
