@@ -36,6 +36,14 @@ npx skills add rantree-hive/hafsql-hive
 - Post community/category resolution through hivemind joins, plus snap/microblog community IDs
 - Index cheat-sheet: which filters hit an index on transfers, votes, `hafd.account_operations`, and `hafd.operations`
 - Dashboard query patterns: `SUM() OVER()` totals before `LIMIT`, per-account bounds with `unnest`, chunked scans, memo matching, new-account discovery
+- Social graph: `hafsql.follows` / `mutes` / `blacklists` / `reblogs`, which lookups are indexed, and where to read follower counts
+- Communities: details, directory, subscriptions, roles and flair (`role_id` mapping), pinned posts
+- Post state from `hivemind_app.hive_posts`: moderator-muted, pinned, NSFW, reply/vote counts, Hot and Trending scores, and the blog feed with reblogs (`hive_feed_cache`)
+- Hivemind `timestamp` columns are UTC without a zone — the driver trap that shifts every time by your UTC offset
+- A whole comment thread in one query, and microblog timelines (Snaps, Waves, Threads) across container accounts
+- Notifications (`hive_notification_cache`, ~90-day window) and mentions
+- Full-text search on the public instance (ParadeDB BM25 index) and its current limits
+- Following a `custom_id` incrementally by op id (bigint cursor) for app indexers
 - Pitfalls checklist
 
 ## Public instance
