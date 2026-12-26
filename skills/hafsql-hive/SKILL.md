@@ -95,6 +95,17 @@ HafSQL has three layers. Always prefer the **dedicated operation tables** (layer
 | `hafd.accounts` | `id` (int), `name` | Account id↔name mapping for joins |
 | `hafd.account_operations` | `account_id`, `operation_id`, `account_op_seq_no` | Account operation index; use for custom_json timeline or cursor-paginated operation history |
 
+**`hivemind_app.hive_accounts` has no `haf_id` column any more** (verified 2026-12-26). It used to map to `hafd.accounts.id`; queries that still join on it fail with `column ha.haf_id does not exist`. Join on `name`, which has a unique index:
+
+```sql
+SELECT a.name, ha.created_at
+FROM hafd.accounts a
+LEFT JOIN hivemind_app.hive_accounts ha ON ha.name = a.name   -- not ha.haf_id = a.id
+WHERE a.name = $1
+```
+
+On the public instance `hive_accounts.id` now equals `hafd.accounts.id` (2000 of 2000 sampled accounts, 2026-12-26). That is an observation, not a documented guarantee, so prefer `name`.
+
 ### Layer 1 — generic views (slow, general)
 
 | View | Use for |
@@ -1002,6 +1013,7 @@ ORDER BY created_at DESC
 | Pitfall | Symptom | Fix |
 |---------|---------|-----|
 | Filtering `haf_operations` by JSONB body fields | Slow scans / timeouts | Use the typed, account-indexed `operation_*` tables (§1) |
+| Joining `hivemind_app.hive_accounts` on `haf_id` | `column ha.haf_id does not exist` | The column was removed: join on `name` (§1) |
 | `dynamic_global_properties … LIMIT 1` without `ORDER BY block_num DESC` | Stale ratio from an arbitrary old block | `ORDER BY block_num DESC LIMIT 1` (§4) |
 | Joining `dynamic_global_properties` without the LIMIT subquery | Result × 100 M rows; client OOM | Scalar subquery `(SELECT vests_per_hive … ORDER BY block_num DESC LIMIT 1)` (§4) |
 | `vests * vests_per_hive` | HP millions of times too big | `vests / vests_per_hive` — it is VESTS per HIVE (§4) |
