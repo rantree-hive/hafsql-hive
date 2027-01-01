@@ -789,15 +789,22 @@ async function query(sql, params = [], cacheKey = null, ttl = 300, timeout = 150
   let lastError;
   for (let attempt = 1; attempt <= 3; attempt++) {
     let client;
+    let broken = false;
     try {
       client = await pool.connect();
-      await client.query(`SET statement_timeout = ${timeout}`);
+      // The timeout must be SET LOCAL inside a transaction: see the note below.
+      await client.query(`BEGIN READ ONLY; SET LOCAL statement_timeout = ${Number(timeout)}`);
       const result = await client.query(sql, params);
+      await client.query('COMMIT');
       circuit.failures = 0;
       if (cacheKey) cache.set(cacheKey, result.rows, ttl);
       return result.rows;
     } catch (err) {
       lastError = err;
+      // Never hand a client back to the pool inside an open or failed transaction.
+      if (client) {
+        try { await client.query('ROLLBACK'); } catch { broken = true; }
+      }
       if (FAIL_FAST(err)) {
         circuit.failures++;
         circuit.openUntil = Date.now() + 60000;
@@ -811,7 +818,7 @@ async function query(sql, params = [], cacheKey = null, ttl = 300, timeout = 150
       }
       throw err;
     } finally {
-      try { client?.release(); } catch {}
+      try { client?.release(broken); } catch {}   // true = discard the connection
     }
   }
   throw lastError;
@@ -824,10 +831,22 @@ module.exports = { query, cache };
 > Use `statement_timeout` per query (not globally) so heavy queries time out
 > without killing the connection for others.
 >
-> Set it with `SET statement_timeout`, as above, **not** as a connection option. The
-> public instance sits behind a pooler that rejects it as a startup parameter:
-> `new Pool({ statement_timeout: 15000 })` fails with
-> `unsupported startup parameter: statement_timeout` (seen 2026-12-19).
+> Set it with `SET LOCAL statement_timeout` inside a transaction, as above. Two other
+> ways look right and do not work on the public instance, which sits behind a pooler in
+> transaction mode:
+>
+> - **As a connection option:** `new Pool({ statement_timeout: 15000 })` fails with
+>   `unsupported startup parameter: statement_timeout` (seen 2026-12-19).
+> - **As a plain `SET` after connecting:** it is silently ignored. Consecutive statements
+>   on one client can land on different backends (`pg_backend_pid()` changes between
+>   queries), and `current_setting('statement_timeout')` stays at the server default of
+>   45 s after the `SET` (seen 2026-12-19, reproduced 2026-12-26).
+>
+> `BEGIN READ ONLY; SET LOCAL statement_timeout = N` sent as one statement, then the
+> query, then `COMMIT`, keeps all three on one backend: a limit set this way cancels a
+> slow query with SQLSTATE `57014`. It costs three round trips per query instead of one.
+> On any error send `ROLLBACK` before releasing the client, and discard the connection
+> if the `ROLLBACK` itself fails.
 
 
 ## 16  Comment edits, stale bodies, and bounding `hafsql.comments` scans
@@ -1050,7 +1069,7 @@ SELECT follower_name FROM hafsql.follows WHERE following_name = $1 LIMIT 100;
 | Need | Source | Notes |
 |------|--------|-------|
 | Community details | `hivemind_app.hive_communities WHERE name = $1` | `title`, `about`, `description`, `flag_text`, `subscribers`, `num_authors`, `num_pending`, `rank`, `lang`, `is_nsfw`, `settings` (JSONB). Unique index on `name`. |
-| Directory | `… WHERE rank > 0 ORDER BY rank` | ~5 500 communities in total; index `(rank, id)`. A GIN full-text index exists on `to_tsvector('english', title || ' ' || about)`. |
+| Directory | `… ORDER BY rank` | ~4 300 communities in total (4 270 on 2027-01-01), every one with `rank > 0`, so a `rank > 0` filter excludes nothing today; index `(rank, id)`. A GIN full-text index exists on `to_tsvector('english', title || ' ' || about)`. |
 | An account's subscriptions | `hafsql.community_subs WHERE account_name = $1` | `community_name`, `created_at` |
 | Roles and flair | `hafsql.community_roles WHERE community_name = $1` | `role` (text), `role_id`, `title` (the user's flair in that community) |
 
@@ -1313,7 +1332,8 @@ LIMIT 500;               -- ~290 ms for one hour of `follow` ops
 | Applying `rawRepToDisplay` to `hafsql.reputations.rep` | Nonsense reputation | `rep` is already display-scale. Convert only the raw `reputation` (§1) |
 | Big multi-account scan in a single query/array | Node heap OOM | Chunk ~1000 accounts, null rows, `setImmediate` between chunks (§20) |
 | Hivemind `timestamp` columns read as local time | Every hivemind time is off by the machine's UTC offset | `AT TIME ZONE 'utc'`, or parse OID 1114 as UTC in the driver (§23) |
-| `statement_timeout` passed as a connection option | `unsupported startup parameter: statement_timeout` | `SET statement_timeout` after connecting (§15) |
+| `statement_timeout` passed as a connection option | `unsupported startup parameter: statement_timeout` | `SET LOCAL statement_timeout` inside a transaction (§15) |
+| Plain `SET statement_timeout` after connecting | No error; the setting is ignored (pooler in transaction mode) and queries run to the server default of 45 s | `BEGIN READ ONLY; SET LOCAL statement_timeout = N`, the query, `COMMIT`; `ROLLBACK` on error (§15) |
 | Joining `hafsql.comments.id` to `hivemind_app.hive_posts.id` | Wrong or no rows — different id spaces | Join on author + permlink (§23) |
 | `COUNT(*)` on `hafsql.follows` for follower counts | ~1 s per popular account | `followers` / `following` from `hive_accounts_info_view` (§21) |
 | `hafsql.reblogs … ORDER BY created_at DESC` for one account | ~4 s | `hivemind_app.hive_feed_cache` (§23) |
